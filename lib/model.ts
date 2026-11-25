@@ -6,13 +6,15 @@
 // snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
 // the ranked board.
 //
-// Implied value follows only from the snapshot's own figures:
+// Implied value follows only from the snapshot's own figures. TVL sets the scale; persistence, growth,
+// category fit and chain breadth adjust it. Every input is a snapshot field; no name is special-cased:
 //
 //   base       = tvl_usd x BASE_MULTIPLE
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(base x growthMult x maturity))
+//   persistence = 0.65 + min(age_days, 1095) / 1095 x 0.35   (age_days unknown: 365)
+//   trajectory  = 0.85 + tanh(change_7d / 18) x 0.25         (missing growth: 0)
+//   categoryFit = 0.88..1.08, from the protocol's category
+//   chainMult   = 1 + min(chains.length - 1, 4) x 0.025
+//   implied    = max(1, round(base x persistence x trajectory x categoryFit x chainMult))
 //
 // The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
 // protocol name is ever special-cased: the same function scores every row.
@@ -43,28 +45,32 @@ export interface Snapshot {
 /** The model's constants, as the dashboard states them and the sandbox may change them. */
 export interface ModelConstants {
   base_multiple: number;
-  growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
+  persistence_floor: number;
+  persistence_range: number;
   maturity_days: number;
+  trajectory_floor: number;
+  trajectory_range: number;
+  trajectory_scale: number;
+  chain_bonus: number;
+  chain_cap: number;
   unknown_age_days: number;
 }
 
 export const MODEL: ModelConstants = {
-  base_multiple: 0.25,
-  growth_weight: 0.5,
-  growth_floor: -60,
-  growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
+  base_multiple: 0.23,
+  persistence_floor: 0.65,
+  persistence_range: 0.35,
   maturity_days: 1095,
+  trajectory_floor: 0.85,
+  trajectory_range: 0.25,
+  trajectory_scale: 18,
+  chain_bonus: 0.025,
+  chain_cap: 4,
   unknown_age_days: 365,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-1';
+export const MODEL_VERSION = 'radar-2';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -97,9 +103,10 @@ export interface BoardRow {
   implied_value_usd: number;
   model: {
     base_multiple: number;
-    growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
+    persistence_multiplier: number;
+    trajectory_multiplier: number;
+    category_multiplier: number;
+    chain_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -118,8 +125,10 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
-  growth_multiplier: number;
-  maturity_multiplier: number;
+  persistence_multiplier: number;
+  trajectory_multiplier: number;
+  category_multiplier: number;
+  chain_multiplier: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -140,6 +149,7 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  watchlist: string[];
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -172,17 +182,35 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The three multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+/** How much a category plausibly benefits from a future governance or product token. */
+function categoryMultiplier(category: string | null): number {
+  const c = (category ?? '').toLowerCase();
+  if (c.includes('risk curator') || c.includes('capital allocator') || c.includes('liquidity manager')) return 1.08;
+  if (c.includes('lending') || c.includes('cdp') || c.includes('collateral')) return 1.05;
+  if (c.includes('dex') || c.includes('yield') || c.includes('farm')) return 1.03;
+  if (c.includes('rwa') || c.includes('basis trading') || c.includes('stablecoin')) return 1.01;
+  if (c.includes('staking') || c.includes('restak') || c.includes('bridge')) return 0.94;
+  if (c.includes('cex') || c.includes('canonical')) return 0.88;
+  return 1.0;
+}
+
+/** A diminishing-rewards multiple for chains, bounded so one large multichain protocol cannot dominate. */
+function chainMultiplier(chains: string[], model: ModelConstants): number {
+  return 1 + Math.min(Math.max(chains.length - 1, 0), model.chain_cap) * model.chain_bonus;
+}
+
+/** The multipliers and the implied value one protocol gets under `model`. */
+export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; persistenceMult: number; trajectoryMult: number; categoryMult: number; chainMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  const trajectoryMult = model.trajectory_floor + Math.tanh(rawGrowth / model.trajectory_scale) * model.trajectory_range;
   const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const persistenceMult = model.persistence_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.persistence_range;
+  const categoryMult = categoryMultiplier(protocol.category);
+  const chainMult = chainMultiplier(protocol.chains, model);
   const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, growthPct, growthMult, maturityMult, age };
+  const implied = Math.max(1, Math.round(base * persistenceMult * trajectoryMult * categoryMult * chainMult));
+  return { implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -230,8 +258,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age };
+    const { implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age } = impliedValue(p, snapshot.as_of, model);
+    return { p, implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -251,9 +279,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     implied_value_usd: s.implied,
     model: {
       base_multiple: model.base_multiple,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
+      persistence_multiplier: round4(s.persistenceMult),
+      trajectory_multiplier: round4(s.trajectoryMult),
+      category_multiplier: round4(s.categoryMult),
+      chain_multiplier: round4(s.chainMult),
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
@@ -382,8 +411,10 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
-    growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
+    persistence_multiplier: row.model.persistence_multiplier,
+    trajectory_multiplier: row.model.trajectory_multiplier,
+    category_multiplier: row.model.category_multiplier,
+    chain_multiplier: row.model.chain_multiplier,
   };
 }
 
@@ -398,6 +429,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    watchlist: snapshot.watchlist,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
