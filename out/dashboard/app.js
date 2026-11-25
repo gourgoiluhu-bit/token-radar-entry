@@ -30,15 +30,24 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  function categoryMultiplier(category) {
-    var c = (category || '').toLowerCase();
-    if (c.indexOf('risk curator') >= 0 || c.indexOf('capital allocator') >= 0 || c.indexOf('liquidity manager') >= 0) return 1.08;
-    if (c.indexOf('lending') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 1.05;
-    if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('farm') >= 0) return 1.03;
-    if (c.indexOf('rwa') >= 0 || c.indexOf('basis trading') >= 0 || c.indexOf('stablecoin') >= 0) return 1.01;
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0 || c.indexOf('bridge') >= 0) return 0.94;
-    if (c.indexOf('cex') >= 0 || c.indexOf('canonical') >= 0) return 0.88;
-    return 1.0;
+  function categoryPoints(category) {
+    var c = (category || '').toLowerCase().trim();
+    if (!c) return 0;
+    if (c.indexOf('risk curator') >= 0 || c.indexOf('capital allocator') >= 0 || c.indexOf('liquidity manager') >= 0) return 1;
+    if (c.indexOf('lending') >= 0 || c.indexOf('uncollateralized lending') >= 0 || c.indexOf('cdp') >= 0) return 0.85;
+    if (c.indexOf('collat') >= 0 || c.indexOf('margin') >= 0 || c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('options') >= 0) return 0.8;
+    if (c.indexOf('dex') >= 0 || c.indexOf('farm') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('liquidity') >= 0) return 0.7;
+    if (c.indexOf('rwa') >= 0 || c.indexOf('indexes') >= 0 || c.indexOf('decentralized ai') >= 0 || c.indexOf('ai agents') >= 0 || c.indexOf('launchpad') >= 0) return 0.65;
+    if (c.indexOf('restak') >= 0 || c.indexOf('staking') >= 0 || c.indexOf('stables') >= 0 || c.indexOf('crypto card') >= 0 || c.indexOf('payments') >= 0) return 0.55;
+    if (c.indexOf('bridge') >= 0 || c.indexOf('chain') >= 0) return 0.5;
+    if (c.indexOf('cex') >= 0 || c.indexOf('otc') >= 0 || c.indexOf('marketplace') >= 0) return 0.45;
+    if (c.indexOf('privacy') >= 0) return 0.75;
+    if (c.indexOf('governance') >= 0 || c.indexOf('incentive') >= 0) return 0.6;
+    if (c.indexOf('insurance') >= 0 || c.indexOf('token locker') >= 0) return 0.5;
+    return 0.5;
+  }
+  function categoryMultiplier(category, model) {
+    return model.category_base + (categoryPoints(category) - 0.75) * model.category_spread;
   }
   function impliedOf(row, model) {
     var growth = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
@@ -46,7 +55,9 @@
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var persistence = model.persistence_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.persistence_range;
     var chains = Math.min(Math.max((row.chains || []).length - 1, 0), model.chain_cap) * model.chain_bonus;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * persistence * trajectory * categoryMultiplier(row.category) * (1 + chains)));
+    var onWatch = watchlist.has(row.slug);
+    var base = row.tvl_usd * model.base_multiple * model.native_share * (onWatch ? model.watchlist_factor : 1);
+    return Math.max(1, Math.round(base * persistence * trajectory * categoryMultiplier(row.category, model) * (1 + chains)));
   }
 
   function el(tag, attrs) {

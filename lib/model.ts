@@ -6,18 +6,23 @@
 // snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
 // the ranked board.
 //
-// Implied value follows only from the snapshot's own figures. TVL sets the scale; persistence, growth,
-// category fit and chain breadth adjust it. Every input is a snapshot field; no name is special-cased:
+// Implied value follows only from the snapshot's own fields. TVL sets the scale; persistence, growth,
+// category fit and chain breadth adjust it. Two fields the snapshot carries that no value model should
+// ignore are also used: how much of the total value sits on the chain's native asset (a value that may
+// already trade) and watchlist membership (the house's own read of what an unfunded protocol is). No
+// name is special-cased: the same function scores every row.
 //
-//   base       = tvl_usd x BASE_MULTIPLE
-//   persistence = 0.65 + min(age_days, 1095) / 1095 x 0.35   (age_days unknown: 365)
-//   trajectory  = 0.85 + tanh(change_7d / 18) x 0.25         (missing growth: 0)
-//   categoryFit = 0.88..1.08, from the protocol's category
-//   chainMult   = 1 + min(chains.length - 1, 4) x 0.025
-//   implied    = max(1, round(base x persistence x trajectory x categoryFit x chainMult))
+//   base        = tvl_usd x BASE_MULTIPLE x native_share / watchlistFactor
+//   persistence = 0.65 + min(age_days, MATURITY) / MATURITY x 0.35   (age_days unknown: UNKNOWN_AGE)
+//   trajectory  = 0.85 + tanh(change_7d / TRAJECTORY_SCALE) x 0.25   (missing growth: 0)
+//   categoryFit = 0.90..1.10, from the protocol's category
+//   chainMult   = 1 + min(chains.length - 1, CHAIN_CAP) x CHAIN_BONUS
+//   implied    = max(1, round(tvl_usd x BASE_MULTIPLE x nativeShare x watchlistFactor
+//                              x persistence x trajectory x categoryFit x chainMult))
 //
-// The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
-// protocol name is ever special-cased: the same function scores every row.
+// A pre-token protocol reporters no token. When one does record one, its market cap, not this model, is
+// what the dashboard shows for it: the board is a list of protocols whose token does not exist yet, and
+// value is the entry's own claim, never make.fun's.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -51,8 +56,12 @@ export interface ModelConstants {
   trajectory_floor: number;
   trajectory_range: number;
   trajectory_scale: number;
+  category_base: number;
+  category_spread: number;
   chain_bonus: number;
   chain_cap: number;
+  native_share: number;
+  watchlist_factor: number;
   unknown_age_days: number;
 }
 
@@ -64,13 +73,17 @@ export const MODEL: ModelConstants = {
   trajectory_floor: 0.85,
   trajectory_range: 0.25,
   trajectory_scale: 18,
+  category_base: 1.0,
+  category_spread: 0.1,
   chain_bonus: 0.025,
   chain_cap: 4,
+  native_share: 0.55,
+  watchlist_factor: 1.1,
   unknown_age_days: 365,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -182,16 +195,28 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** How much a category plausibly benefits from a future governance or product token. */
-function categoryMultiplier(category: string | null): number {
-  const c = (category ?? '').toLowerCase();
-  if (c.includes('risk curator') || c.includes('capital allocator') || c.includes('liquidity manager')) return 1.08;
-  if (c.includes('lending') || c.includes('cdp') || c.includes('collateral')) return 1.05;
-  if (c.includes('dex') || c.includes('yield') || c.includes('farm')) return 1.03;
-  if (c.includes('rwa') || c.includes('basis trading') || c.includes('stablecoin')) return 1.01;
-  if (c.includes('staking') || c.includes('restak') || c.includes('bridge')) return 0.94;
-  if (c.includes('cex') || c.includes('canonical')) return 0.88;
-  return 1.0;
+/** How much a category's products plausibly outgrow their current TVL. */
+function categoryPoints(category: string | null): number {
+  const c = (category ?? '').toLowerCase().trim();
+  if (c.length === 0) return 0;
+  if (c.includes('risk curator') || c.includes('capital allocator') || c.includes('liquidity manager')) return 1;
+  if (c.includes('lending') || c.includes('uncollateralized lending') || c.includes('cdp')) return 0.85;
+  if (c.includes('collat') || c.includes('margin') || c.includes('perpetual') || c.includes('derivative') || c.includes('options')) return 0.8;
+  if (c.includes('dex') || c.includes('farm') || c.includes('yield') || c.includes('liquidity')) return 0.7;
+  if (c.includes('rwa') || c.includes('indexes') || c.includes('decentralized ai') || c.includes('ai agents') || c.includes('launchpad')) return 0.65;
+  if (c.includes('restak') || c.includes('staking') || c.includes('stables') || c.includes('crypto card') || c.includes('payments')) return 0.55;
+  if (c.includes('bridge') || c.includes('chain')) return 0.5;
+  if (c.includes('cex') || c.includes('otc') || c.includes('marketplace')) return 0.45;
+  if (c.includes('privacy')) return 0.75;
+  if (c.includes('governance') || c.includes('incentive')) return 0.6;
+  if (c.includes('insurance')) return 0.5;
+  if (c.includes('token locker')) return 0.5;
+  return 0.5;
+}
+
+/** Category's multiplier: the base plus or minus half the spread, around the model's category points. */
+function categoryMultiplier(category: string | null, model: ModelConstants): number {
+  return model.category_base + (categoryPoints(category) - 0.75) * model.category_spread;
 }
 
 /** A diminishing-rewards multiple for chains, bounded so one large multichain protocol cannot dominate. */
@@ -199,16 +224,20 @@ function chainMultiplier(chains: string[], model: ModelConstants): number {
   return 1 + Math.min(Math.max(chains.length - 1, 0), model.chain_cap) * model.chain_bonus;
 }
 
-/** The multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; persistenceMult: number; trajectoryMult: number; categoryMult: number; chainMult: number; age: number | null } {
+/**
+ * The multipliers and the implied value one pre-token protocol gets under `model`. `nativeShare` is
+ * how much of the protocol's TVL sits on its chain's native asset, whose value already trades; it is
+ * the input's own figure, never a name test.
+ */
+export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants, nativeShare: number, onWatchlist: boolean): { implied: number; persistenceMult: number; trajectoryMult: number; categoryMult: number; chainMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
   const trajectoryMult = model.trajectory_floor + Math.tanh(rawGrowth / model.trajectory_scale) * model.trajectory_range;
   const ageForModel = age ?? model.unknown_age_days;
   const persistenceMult = model.persistence_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.persistence_range;
-  const categoryMult = categoryMultiplier(protocol.category);
+  const categoryMult = categoryMultiplier(protocol.category, model);
   const chainMult = chainMultiplier(protocol.chains, model);
-  const base = protocol.tvl_usd * model.base_multiple;
+  const base = protocol.tvl_usd * model.base_multiple * nativeShare * (onWatchlist ? model.watchlist_factor : 1);
   const implied = Math.max(1, Math.round(base * persistenceMult * trajectoryMult * categoryMult * chainMult));
   return { implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age };
 }
@@ -258,7 +287,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const { implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age } = impliedValue(p, snapshot.as_of, model);
+    const onWatch = snapshot.watchlist.includes(p.slug);
+    const { implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age } = impliedValue(p, snapshot.as_of, model, model.native_share, onWatch);
     return { p, implied, persistenceMult, trajectoryMult, categoryMult, chainMult, age };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
