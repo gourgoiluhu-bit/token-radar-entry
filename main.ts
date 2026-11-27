@@ -111,6 +111,7 @@ const outDir = options.output;
 
 // Score the snapshot, then refuse any board the gate would reject.
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
+if (snapshot.protocols.length === 0) fail('token radar: snapshot has no protocols\n');
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) fail(`token radar: invalid board for gate: ${issue}\n`);
